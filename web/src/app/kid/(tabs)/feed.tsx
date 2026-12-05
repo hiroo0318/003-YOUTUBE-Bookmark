@@ -1,8 +1,8 @@
 "use client";
 
 import Link from "next/link";
-import { useDeferredValue, useEffect, useMemo, useRef, useState, useTransition } from "react";
-import { loadOlderAction, refreshFeedAction, searchInChannelAction, toggleLikeAction } from "@/app/actions";
+import { useCallback, useEffect, useMemo, useRef, useState, useTransition } from "react";
+import { feedPageAction, loadOlderAction, refreshFeedAction, searchInChannelAction, toggleLikeAction } from "@/app/actions";
 import { IconSearch } from "@/components/icons";
 import { LikeToggle } from "@/components/like-button";
 import { ScrollArea } from "@/components/scroll-area";
@@ -13,29 +13,31 @@ import type { ChannelLite, FeedVideo } from "@/lib/data";
 import { clockTime, timeAgo } from "@/lib/format";
 import type { SearchVideo } from "@/lib/youtube";
 
-// 한 번에 그리는 카드 수. 목록 끝이 보이면 이만큼씩 더 그린다(전체 수백 개를 한꺼번에 그리면 화면이 멈춘다).
-const PAGE_SIZE = 40;
+type Kind = "video" | "short";
+type Page = { items: FeedVideo[]; hasMore: boolean };
 
+// 채널 영상 탭. 목록은 서버에서 한 쪽(40개)씩 받는다: 채널·좋아요·영상/쇼츠·검색어가 바뀌면 처음부터, 목록 끝에 가까워지면 다음 쪽.
 export function Feed({
-  videos,
+  initialPage,
   channels,
   likedIds,
   searchRemaining,
   lastFetchedAt,
   initialChannel = "all",
 }: {
-  videos: FeedVideo[];
+  initialPage: Page;
   channels: ChannelLite[];
   likedIds: string[];
   searchRemaining: number;
   lastFetchedAt: string | null;
   initialChannel?: string;
 }) {
-  const [query, setQuery] = useState("");
-  // chip: "all" | "liked" | 채널 ID
-  const [chip, setChip] = useState<string>(
-    initialChannel === "liked" || channels.some((c) => c.channelId === initialChannel) ? initialChannel : "all",
-  );
+  const [query, setQuery] = useState(""); // 입력창
+  const [searchQ, setSearchQ] = useState(""); // 실제로 찾는 검색어(입력 후 0.3초)
+  const searchTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  // chip: "all" | "liked" | 채널 ID (서버에서 유효성 확인 후 넘어온다)
+  const [chip, setChip] = useState<string>(initialChannel);
+  const [kind, setKind] = useState<Kind>("video");
   const [liked, setLiked] = useState<string[]>(likedIds); // 좋아요 누른 순서(최근 먼저)
   const [likeError, setLikeError] = useState("");
   const likedSet = useMemo(() => new Set(liked), [liked]);
@@ -43,57 +45,73 @@ export function Feed({
   const [refreshing, startRefresh] = useTransition();
   const [more, setMore] = useState<{ items: SearchVideo[]; error?: string } | null>(null);
   const [searchingMore, startMore] = useTransition();
-  const [kind, setKind] = useState<"video" | "short">("video");
   const [remaining, setRemaining] = useState(searchRemaining);
 
-  // 로고 선택 표시는 바로 바꾸고, 목록은 그 다음에 그린다(누른 즉시 반응하도록).
-  const listChip = useDeferredValue(chip);
-  const listQuery = useDeferredValue(query);
+  // 지금 보이는 목록. 늦게 온 이전 요청의 응답은 버린다(reqId).
+  const [items, setItems] = useState<FeedVideo[]>(initialPage.items);
+  const [hasMore, setHasMore] = useState(initialPage.hasMore);
+  const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState("");
+  const reqId = useRef(0);
+  const filterKey = `${chip}|${kind}|${searchQ}`;
 
-  // 채널(또는 좋아요)·검색어로 거른 뒤 일반 영상과 쇼츠로 나눈다.
-  // 좋아요는 누른 순서대로, 재생 불가로 바뀐 영상도 '볼 수 없는 영상'으로 남겨 뺄 수 있게 한다.
-  const { longs, shorts } = useMemo(() => {
-    const q = listQuery.trim().toLowerCase();
-    const byId = new Map(videos.map((v) => [v.videoId, v]));
-    const pool =
-      listChip === "liked"
-        ? liked.map((id) => byId.get(id)).filter((v): v is FeedVideo => !!v)
-        : videos.filter((v) => v.playable && (listChip === "all" || v.channelId === listChip));
-    const base = pool.filter((v) => !q || v.title.toLowerCase().includes(q) || v.channelTitle.toLowerCase().includes(q));
-    return { longs: base.filter((v) => !v.isShort), shorts: base.filter((v) => v.isShort) };
-  }, [videos, listQuery, listChip, liked]);
+  const fetchPage = useCallback(
+    async (next: { chip: string; kind: Kind; q: string }, offset: number) => {
+      const id = ++reqId.current;
+      setLoading(true);
+      setLoadError("");
+      try {
+        const r = await feedPageAction({ ...next, offset });
+        if (id !== reqId.current) return;
+        setItems((cur) => (offset === 0 ? r.items : [...cur, ...r.items.filter((n) => !cur.some((o) => o.videoId === n.videoId))]));
+        setHasMore(r.hasMore);
+      } catch {
+        if (id === reqId.current) setLoadError("영상을 불러오지 못했어요. 잠시 후 다시 시도해 주세요.");
+      } finally {
+        if (id === reqId.current) setLoading(false);
+      }
+    },
+    [],
+  );
 
-  // 먼저 화면에 반영하고 저장한다. 실패하면 되돌린다.
+  // 조건을 바꾸면 목록을 비우고 처음부터 받는다.
+  const applyFilter = (next: { chip?: string; kind?: Kind; q?: string }) => {
+    const f = { chip: next.chip ?? chip, kind: next.kind ?? kind, q: next.q ?? searchQ };
+    setChip(f.chip);
+    setKind(f.kind);
+    setSearchQ(f.q);
+    setItems([]);
+    setHasMore(false);
+    setMore(null);
+    void fetchPage(f, 0);
+  };
+  const loadMore = useCallback(() => {
+    if (loading || !hasMore) return;
+    void fetchPage({ chip, kind, q: searchQ }, items.length);
+  }, [loading, hasMore, fetchPage, chip, kind, searchQ, items.length]);
+
+  // 먼저 화면에 반영하고 저장한다. 실패하면 되돌린다. 좋아요 보기에서 취소하면 목록에서도 뺀다.
   const toggleLike = async (videoId: string) => {
     const on = !likedSet.has(videoId);
     setLikeError("");
     setLiked((cur) => (on ? [videoId, ...cur] : cur.filter((id) => id !== videoId)));
+    if (!on && chip === "liked") setItems((cur) => cur.filter((v) => v.videoId !== videoId));
     const r = await toggleLikeAction(videoId, on);
     if (!r.ok) {
       setLiked((cur) => (on ? cur.filter((id) => id !== videoId) : [videoId, ...cur]));
       setLikeError(r.error);
     }
   };
-  const filtered = kind === "video" ? longs : shorts;
 
-  // 보이는 카드 수: 채널·종류·검색어가 바뀌면 처음 PAGE_SIZE개부터 다시 시작한다.
-  const listKey = `${listChip}-${kind}-${listQuery}`;
-  const [shown, setShown] = useState({ key: listKey, count: PAGE_SIZE });
-  const visible = shown.key === listKey ? shown.count : PAGE_SIZE;
+  // 목록 끝이 가까워지면 다음 쪽을 받는다.
   const sentinel = useRef<HTMLDivElement>(null);
-  const hasMoreRows = visible < filtered.length;
   useEffect(() => {
     const el = sentinel.current;
-    if (!el || !hasMoreRows) return;
-    const io = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((e) => e.isIntersecting)) setShown({ key: listKey, count: visible + PAGE_SIZE });
-      },
-      { rootMargin: "600px 0px" },
-    );
+    if (!el || !hasMore) return;
+    const io = new IntersectionObserver((entries) => entries.some((e) => e.isIntersecting) && loadMore(), { rootMargin: "600px 0px" });
     io.observe(el);
     return () => io.disconnect();
-  }, [listKey, visible, hasMoreRows]);
+  }, [hasMore, loadMore]);
 
   if (channels.length === 0) {
     return (
@@ -122,8 +140,11 @@ export function Feed({
             type="search"
             value={query}
             onChange={(e) => {
-              setQuery(e.target.value);
+              const v = e.target.value;
+              setQuery(v);
               setMore(null);
+              clearTimeout(searchTimer.current);
+              searchTimer.current = setTimeout(() => applyFilter({ q: v.trim() }), 300);
             }}
             placeholder="승인 채널에서 찾기"
             className="appearance-none h-12 w-full rounded-xl border border-line bg-surface pl-10 pr-3.5 text-control outline-none focus:border-accent"
@@ -133,10 +154,7 @@ export function Feed({
         <ChannelRail
           channels={channels}
           selected={chip}
-          onToggle={(id) => {
-            setChip((cur) => (cur === id ? "all" : id));
-            setMore(null);
-          }}
+          onToggle={(id) => applyFilter({ chip: chip === id ? "all" : id })}
         />
 
         <div role="tablist" aria-label="영상 종류" className="mx-5 mt-2 grid grid-cols-2 rounded-xl bg-track p-1">
@@ -151,7 +169,7 @@ export function Feed({
               type="button"
               role="tab"
               aria-selected={kind === k}
-              onClick={() => setKind(k)}
+              onClick={() => k !== kind && applyFilter({ kind: k })}
               className={`h-9 rounded-[9px] text-body ${
                 kind === k ? "bg-surface font-semibold text-ink shadow-[0_1px_2px_rgba(21,23,26,0.08)]" : "font-medium text-sub"
               }`}
@@ -166,7 +184,12 @@ export function Feed({
           <button
             type="button"
             disabled={refreshing}
-            onClick={() => startRefresh(() => refreshFeedAction())}
+            onClick={() =>
+              startRefresh(async () => {
+                await refreshFeedAction();
+                await fetchPage({ chip, kind, q: searchQ }, 0);
+              })
+            }
             className="h-9 rounded-lg px-2 font-semibold text-accent-strong disabled:opacity-50"
           >
             {refreshing ? "가져오는 중…" : "새 영상 가져오기"}
@@ -174,10 +197,10 @@ export function Feed({
         </div>
       </div>
 
-      <ScrollArea resetKey={`${chip}-${kind}`} className="flex flex-col gap-3.5 px-5 pb-4 pt-1">
+      <ScrollArea resetKey={filterKey} className="flex flex-col gap-3.5 px-5 pb-4 pt-1">
         {likeError ? <p className="text-caption text-danger-ink">{likeError}</p> : null}
         {kind === "video"
-          ? longs.slice(0, visible).map((v) => (
+          ? items.map((v) => (
               <div key={v.videoId} className="flex items-end gap-1">
                 {v.playable ? (
                   <Link href={`/kid/watch/${v.videoId}`} className="flex min-w-0 flex-1 gap-3 text-ink">
@@ -204,10 +227,10 @@ export function Feed({
               </div>
             ))
           : null}
-        {kind === "short" && shorts.length > 0 ? (
+        {kind === "short" && items.length > 0 ? (
           // 쇼츠는 한 편씩 눌러 재생한다(연속 넘겨보기 피드는 만들지 않는다).
           <div className="grid grid-cols-3 gap-x-2 gap-y-3">
-            {shorts.slice(0, visible).map((v) => (
+            {items.map((v) => (
               <div key={v.videoId} className="relative flex min-w-0 flex-col">
                 {v.playable ? (
                   <Link href={`/kid/watch/${v.videoId}`} className="flex min-w-0 flex-col gap-1.5 text-ink">
@@ -228,13 +251,24 @@ export function Feed({
           </div>
         ) : null}
 
-        {hasMoreRows ? <div ref={sentinel} className="h-px" aria-hidden /> : null}
-
-        {isChannel && !query.trim() && !hasMoreRows ? (
-          <OlderButton key={`${chip}-${kind}`} channelId={chip} kind={kind} />
+        {hasMore ? <div ref={sentinel} className="h-px" aria-hidden /> : null}
+        {loading ? (
+          <p role="status" className="flex items-center justify-center gap-2 py-6 text-caption text-sub">
+            <span className="size-4 animate-spin rounded-full border-2 border-track border-t-accent" aria-hidden />
+            불러오는 중이에요
+          </p>
+        ) : null}
+        {loadError ? (
+          <button type="button" onClick={() => void fetchPage({ chip, kind, q: searchQ }, items.length)} className="py-3 text-caption font-semibold text-danger-ink">
+            {loadError} 다시 시도
+          </button>
         ) : null}
 
-        {filtered.length === 0 ? (
+        {isChannel && !searchQ && !hasMore && !loading ? (
+          <OlderButton key={`${chip}-${kind}`} channelId={chip} kind={kind} onAdded={() => void fetchPage({ chip, kind, q: searchQ }, items.length)} />
+        ) : null}
+
+        {items.length === 0 && !loading && !loadError ? (
           <div className="flex flex-col gap-1.5 px-3 py-12 text-center">
             {chip === "liked" && !query.trim() ? (
               <>
@@ -244,20 +278,20 @@ export function Feed({
             ) : (
               <>
                 <span className="text-subhead font-semibold">
-                  {query.trim() ? "최근 영상에서 찾지 못했어요" : kind === "short" ? "아직 쇼츠가 없어요" : "아직 영상이 없어요"}
+                  {searchQ ? "찾는 영상이 없어요" : kind === "short" ? "아직 쇼츠가 없어요" : "아직 영상이 없어요"}
                 </span>
                 <span className="text-caption text-sub">
-                  {chip === "liked" ? "좋아요한 영상에서 찾아요." : "승인 채널마다 최근 50개 영상에서 찾아요."}
+                  {chip === "liked" ? "좋아요한 영상에서 찾아요." : "승인 채널에 저장된 영상에서 찾아요."}
                 </span>
               </>
             )}
-            {isChannel && query.trim() ? (
+            {isChannel && searchQ ? (
               <button
                 type="button"
                 disabled={searchingMore}
                 onClick={() =>
                   startMore(async () => {
-                    const r = await searchInChannelAction(chip, query);
+                    const r = await searchInChannelAction(chip, searchQ);
                     if (r.remaining !== undefined) setRemaining(r.remaining);
                     setMore(r.ok ? { items: r.items } : { items: [], error: r.error });
                   })
@@ -267,7 +301,7 @@ export function Feed({
                 {searchingMore ? "찾는 중…" : "YouTube에서 이 채널 더 찾기"}
               </button>
             ) : null}
-            {isChannel && query.trim() ? <SearchQuota remaining={remaining} className="mt-1.5" /> : null}
+            {isChannel && searchQ ? <SearchQuota remaining={remaining} className="mt-1.5" /> : null}
           </div>
         ) : null}
 
@@ -287,7 +321,7 @@ export function Feed({
 }
 
 // 고른 채널 하나에서 저장된 영상보다 오래된 영상을 50개씩 더 받는다.
-function OlderButton({ channelId, kind }: { channelId: string; kind: "video" | "short" }) {
+function OlderButton({ channelId, kind, onAdded }: { channelId: string; kind: Kind; onAdded: () => void }) {
   const [pending, start] = useTransition();
   const [state, setState] = useState<{ done: boolean; message: string }>({ done: false, message: "" });
   const label = kind === "short" ? "이전 쇼츠 더 보기" : "이전 영상 더 보기";
@@ -302,6 +336,7 @@ function OlderButton({ channelId, kind }: { channelId: string; kind: "video" | "
           start(async () => {
             const r = await loadOlderAction(channelId, kind);
             if (!r.ok) return setState({ done: false, message: r.error });
+            if (r.added > 0) onAdded(); // 받은 이전 영상을 목록 끝에 이어 붙인다
             if (r.done) setState({ done: true, message: r.added === 0 ? "더 불러올 영상이 없어요." : "" });
             else setState({ done: false, message: "" });
           })

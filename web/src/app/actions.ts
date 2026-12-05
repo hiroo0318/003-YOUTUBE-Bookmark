@@ -2,7 +2,7 @@
 
 import { revalidatePath } from "next/cache";
 import { requireMe } from "@/lib/auth";
-import { getChannelStatusMap, type ChannelStatus } from "@/lib/data";
+import { getChannelStatusMap, getFeedPage, type ChannelStatus, type FeedQuery } from "@/lib/data";
 import { notifyChild, notifyMember, notifyParents } from "@/lib/push";
 import { createAdminClient, createClient } from "@/lib/supabase/server";
 import { QuotaExceededError, searchChannels, searchVideos, type SearchChannel, type SearchVideo } from "@/lib/youtube";
@@ -215,6 +215,17 @@ export async function setTodayBonusAction(profileId: string, add: number) {
   }
   revalidatePath("/parent/watch");
   return { ok: true as const };
+}
+
+// 채널 영상 탭 목록 한 쪽(채널·좋아요·영상/쇼츠·검색어별, 최신순). DB만 조회하고 YouTube API는 부르지 않는다.
+export async function feedPageAction(fq: FeedQuery) {
+  const me = await requireMe("child");
+  return getFeedPage(me.profileId!, {
+    chip: String(fq.chip || "all"),
+    kind: fq.kind === "short" ? "short" : "video",
+    q: String(fq.q ?? ""),
+    offset: Number(fq.offset) || 0,
+  });
 }
 
 export async function refreshFeedAction() {
