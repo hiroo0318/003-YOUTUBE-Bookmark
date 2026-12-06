@@ -205,7 +205,34 @@ export async function recheckVideos(maxVideos = 500) {
     .or(`fetched_at.lt.${cutoff},and(playable.eq.false,fetched_at.lt.${unplayableCutoff})`)
     .order("fetched_at", { ascending: true })
     .limit(maxVideos);
-  if (!rows?.length) return 0;
+  return recheckRows(rows ?? []);
+}
+
+// 좋아요 목록을 열 때: 재생 불가로 표시된 좋아요 영상을 바로 다시 확인한다(공개 예정이 공개됐거나 비공개가 풀렸으면 되살림).
+// 같은 영상은 10분에 한 번만 확인한다(목록을 여러 번 열어도 할당량을 아낌). 50개당 일반 할당량 1단위.
+export async function recheckUnplayableLikes(profileId: string) {
+  const admin = createAdminClient();
+  const { data: likes } = await admin.from("video_likes").select("video_id").eq("profile_id", profileId);
+  const liked = (likes ?? []).map((l) => l.video_id as string);
+  if (liked.length === 0) return 0;
+  const since = new Date(Date.now() - 10 * 60_000).toISOString();
+  const rows: { video_id: string; is_short: boolean | null }[] = [];
+  for (let i = 0; i < liked.length; i += 150) {
+    const { data } = await admin
+      .from("yt_video_cache")
+      .select("video_id, is_short")
+      .in("video_id", liked.slice(i, i + 150))
+      .eq("playable", false)
+      .lt("fetched_at", since);
+    rows.push(...((data ?? []) as { video_id: string; is_short: boolean | null }[]));
+  }
+  return recheckRows(rows);
+}
+
+// 영상들을 YouTube에서 다시 확인해 저장 정보를 갱신한다. 응답에 없으면(삭제·비공개) 지우되, 요청 계기·좋아요 영상은 재생 불가로 남긴다.
+async function recheckRows(rows: { video_id: string; is_short: boolean | null }[]) {
+  if (!rows.length) return 0;
+  const admin = createAdminClient();
   const shortMap = new Map(rows.map((r) => [r.video_id as string, r.is_short as boolean | null]));
   const ids = [...shortMap.keys()];
   const details = await getVideos(ids);

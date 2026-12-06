@@ -6,7 +6,7 @@ import { getChannelStatusMap, getFeedPage, type ChannelStatus, type FeedQuery } 
 import { notifyChild, notifyMember, notifyParents } from "@/lib/push";
 import { createAdminClient, createClient } from "@/lib/supabase/server";
 import { QuotaExceededError, searchChannels, searchVideos, type SearchChannel, type SearchVideo } from "@/lib/youtube";
-import { addSearchUsage, ensureChannels, ensureVideos, loadOlderVideos, refreshChannelVideos, refreshProfileChannels } from "@/lib/yt-cache";
+import { addSearchUsage, ensureChannels, ensureVideos, loadOlderVideos, recheckUnplayableLikes, refreshChannelVideos, refreshProfileChannels } from "@/lib/yt-cache";
 
 type Fail = { ok: false; error: string; remaining?: number };
 const QUOTA_MSG = "오늘 검색 횟수를 다 썼어요. 승인 채널 영상은 계속 볼 수 있어요.";
@@ -220,6 +220,8 @@ export async function setTodayBonusAction(profileId: string, add: number) {
 // 채널 영상 탭 목록 한 쪽(채널·좋아요·영상/쇼츠·검색어별, 최신순). DB만 조회하고 YouTube API는 부르지 않는다.
 export async function feedPageAction(fq: FeedQuery) {
   const me = await requireMe("child");
+  // 좋아요 목록을 처음 열 때는 '볼 수 없는 영상'을 바로 다시 확인한다(기다리지 않아도 되살아나게).
+  if (fq.chip === "liked" && !fq.offset) await recheckUnplayableLikes(me.profileId!).catch((e) => console.error("recheck likes failed", e));
   return getFeedPage(me.profileId!, {
     chip: String(fq.chip || "all"),
     kind: fq.kind === "short" ? "short" : "video",
