@@ -5,6 +5,7 @@ import { QuotaExceededError, getChannels, getPlaylistPage, getVideos, splitPlayl
 
 const HOUR = 3600_000;
 const STALE_MS = 6 * HOUR; // 승인 채널 영상 갱신 주기
+const UNPLAYABLE_RECHECK_MS = 6 * HOUR; // 재생 불가 영상은 더 자주 확인(예정 공개·일시 비공개가 풀리면 바로 되살린다)
 const MAX_AGE_MS = 30 * 24 * HOUR; // 정책상 최대 보관 기간(이 안에 다시 확인하거나 지운다)
 const RECHECK_MS = 7 * 24 * HOUR; // 저장 영상·채널 정보를 다시 확인하는 주기
 
@@ -196,10 +197,12 @@ export async function loadOlderVideos(channelId: string, kind: Kind): Promise<{ 
 export async function recheckVideos(maxVideos = 500) {
   const admin = createAdminClient();
   const cutoff = new Date(Date.now() - RECHECK_MS).toISOString();
+  const unplayableCutoff = new Date(Date.now() - UNPLAYABLE_RECHECK_MS).toISOString();
+  // 7일 지난 영상 + 재생 불가로 표시된 지 6시간 지난 영상(공개 예정·일시 비공개였다가 풀린 경우를 빨리 되살린다)
   const { data: rows } = await admin
     .from("yt_video_cache")
     .select("video_id, is_short")
-    .lt("fetched_at", cutoff)
+    .or(`fetched_at.lt.${cutoff},and(playable.eq.false,fetched_at.lt.${unplayableCutoff})`)
     .order("fetched_at", { ascending: true })
     .limit(maxVideos);
   if (!rows?.length) return 0;
