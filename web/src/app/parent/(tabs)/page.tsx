@@ -8,24 +8,30 @@ import { getChannelLites, getVideoLites } from "@/lib/data";
 import { timeAgo } from "@/lib/format";
 import { getProfiles, getStateLog, STATE_ACTION_LABEL, type StateAction } from "@/lib/parent-data";
 import { createClient } from "@/lib/supabase/server";
+import { startTiming } from "@/lib/timing";
 import { DecidedToast } from "./decided-toast";
 
 export default async function ParentInbox({ searchParams }: PageProps<"/parent">) {
+  const tm = startTiming("page /parent");
   const me = await requireMe("parent");
+  tm.mark("requireMe");
   const { decided, kid: decidedKid, who: whoParam } = await searchParams;
   const supabase = await createClient();
   // 아이별로 보기: who = 아이 프로필 ID(없으면 전체). 대기 건수는 아이별로 세야 해서 전체를 받아 거르고, 최근 처리는 DB에서 거른다.
-  const profiles = await getProfiles(me.familyId);
-  const who = profiles.some((p) => p.id === whoParam) ? (whoParam as string) : null;
-  const [{ data: allPending }, done] = await Promise.all([
+  // 조회를 한 번에 동시에 보낸다(차례로 기다리면 DB 왕복이 쌓인다). 이력은 가족 범위(RLS)라 who를 그대로 넘겨도 안전하다.
+  const whoArg = typeof whoParam === "string" ? whoParam : null;
+  const [profiles, { data: allPending }, done] = await Promise.all([
+    getProfiles(me.familyId),
     supabase
       .from("channel_requests")
       .select("id, profile_id, channel_id, trigger_video_ids, last_trigger_video_id, updated_at")
       .eq("family_id", me.familyId)
       .eq("status", "pending")
       .order("updated_at", { ascending: false }),
-    getStateLog(me.familyId, { profileId: who, limit: 15 }),
+    getStateLog(me.familyId, { profileId: whoArg, limit: 15 }),
   ]);
+  tm.mark("lists");
+  const who = profiles.some((p) => p.id === whoArg) ? whoArg : null;
   const pending = (allPending ?? []).filter((r) => !who || r.profile_id === who);
   const pendingBy = new Map<string, number>();
   for (const r of allPending ?? []) pendingBy.set(r.profile_id, (pendingBy.get(r.profile_id) ?? 0) + 1);
@@ -35,8 +41,12 @@ export default async function ParentInbox({ searchParams }: PageProps<"/parent">
   ];
   const names = new Map(profiles.map((p) => [p.id, p.name]));
   const all = [...pending.map((r) => ({ channel_id: r.channel_id })), ...done.map((d) => ({ channel_id: d.channelId }))];
-  const channels = await getChannelLites(all.map((r) => r.channel_id));
-  const videos = await getVideoLites(pending.map((r) => r.last_trigger_video_id ?? ""));
+  const [channels, videos] = await Promise.all([
+    getChannelLites(all.map((r) => r.channel_id)),
+    getVideoLites(pending.map((r) => r.last_trigger_video_id ?? "")),
+  ]);
+  tm.mark("details");
+  tm.done();
 
   return (
     <>
