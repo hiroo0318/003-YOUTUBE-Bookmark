@@ -23,10 +23,14 @@ export async function proxy(request: NextRequest) {
     },
   );
 
+  const t0 = performance.now();
   const { data } = await supabase.auth.getClaims();
+  const claimsMs = Math.round(performance.now() - t0);
   const path = request.nextUrl.pathname;
   // /api/cron은 로그인 대신 CRON_SECRET으로 보호한다. /api/health는 서버 깨우기용(내용 없음).
-  const isPublic = path === "/login" || path.startsWith("/auth/") || path.startsWith("/api/cron/") || path === "/api/health";
+  const isPublic = path === "/login" || path.startsWith("/auth/") || path.startsWith("/api/cron/") || path === "/api/health" || path === "/api/perf";
+  // 임시 측정(2026-12-08): 로그인 확인(세션 갱신 포함)에 걸린 시간
+  if (!path.startsWith("/_next") && !path.startsWith("/api/")) console.log(`[timing] proxy ${path} getClaims=${claimsMs}ms`);
 
   if (!data?.claims && !isPublic) {
     const url = request.nextUrl.clone();

@@ -1,6 +1,7 @@
 import type { Metadata, Viewport } from "next";
 import { IBM_Plex_Sans_KR } from "next/font/google";
 import "./globals.css";
+import { PerfBeacon } from "@/components/perf-beacon";
 
 const plex = IBM_Plex_Sans_KR({
   variable: "--font-plex",
@@ -26,6 +27,7 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
     <html lang="ko" className={`${plex.variable} h-full antialiased`}>
       <body className="min-h-full font-sans">
         <div className="mx-auto flex min-h-dvh w-full max-w-[480px] flex-col bg-bg">{children}</div>
+        <PerfBeacon />
       </body>
     </html>
   );
